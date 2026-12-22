@@ -37,6 +37,8 @@ jobs:
 
       # ── Download fresh IP range files ──────────────────
       - name: Download IP range files
+        env:
+          GITHUB_TOKEN: ${{ github.token }}   # authenticated api.github.com/meta (higher rate limit)
         run: python scripts/download_ip_ranges.py
 
       # ── Install Lambda dependencies ────────────────────

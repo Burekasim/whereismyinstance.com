@@ -13,6 +13,8 @@ import json
 import os
 import re
 import sys
+import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -20,12 +22,47 @@ OUT_DIR = Path(__file__).parent.parent / "lambda" / "json"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 
+# Transient failures (timeouts, connection resets, 429, 5xx) are retried with
+# backoff; anything else (404, 403 auth, ...) fails at once.
+FETCH_ATTEMPTS = 3
+FETCH_BACKOFF = (5, 15)       # seconds before attempt 2 and 3
+MAX_RETRY_AFTER = 60          # cap on a server-requested Retry-After wait
+RETRY_STATUS = {429, 500, 502, 503, 504}
+
+
+def _headers(url: str) -> dict:
+    headers = {"User-Agent": "whereismyinstance/1.0"}
+    # api.github.com allows 60 unauthenticated requests/hour per IP, and
+    # GitHub-hosted runners share IPs, so the meta call hit 403 rate limits.
+    # The workflow's GITHUB_TOKEN gets its own, much higher quota.
+    token = os.environ.get("GITHUB_TOKEN")
+    if token and url.startswith("https://api.github.com/"):
+        headers["Authorization"] = f"Bearer {token}"
+    return headers
+
+
 def fetch(url: str, *, text=False) -> bytes | str:
-    print(f"  GET {url}")
-    req = urllib.request.Request(url, headers={"User-Agent": "whereismyinstance/1.0"})
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        data = resp.read()
-    return data.decode() if text else data
+    for attempt in range(1, FETCH_ATTEMPTS + 1):
+        print(f"  GET {url}" + (f" (attempt {attempt})" if attempt > 1 else ""))
+        req = urllib.request.Request(url, headers=_headers(url))
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                data = resp.read()
+            return data.decode() if text else data
+        except urllib.error.HTTPError as exc:
+            if exc.code not in RETRY_STATUS or attempt == FETCH_ATTEMPTS:
+                raise
+            wait = FETCH_BACKOFF[attempt - 1]
+            retry_after = exc.headers.get("Retry-After", "") if exc.headers else ""
+            if retry_after.isdigit():
+                wait = min(int(retry_after), MAX_RETRY_AFTER)
+            print(f"    HTTP {exc.code}, retrying in {wait}s", file=sys.stderr)
+        except (urllib.error.URLError, TimeoutError, ConnectionError) as exc:
+            if attempt == FETCH_ATTEMPTS:
+                raise
+            wait = FETCH_BACKOFF[attempt - 1]
+            print(f"    {exc}, retrying in {wait}s", file=sys.stderr)
+        time.sleep(wait)
 
 
 def save(name: str, data: bytes | str):
